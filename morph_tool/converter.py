@@ -1,7 +1,6 @@
 """A morphology converter that tries to keep the soma surface equal."""
 import logging
 from pathlib import Path
-import tempfile
 
 import numpy as np
 from scipy.optimize import minimize_scalar
@@ -58,22 +57,23 @@ def get_sides(points, major, minor):
 
 
 def make_convex(sides, rads):
-    """Keep only points that make path convex."""
-    def convex_idx(m):
-        """Return index to elements of m that make it convex.
+    """Keep only the points along which each side's major coordinate strictly increases.
 
-        Note: not efficient at the moment
-        # now we have the two sides without the min and max points (rads[0]=0)
-        # we hope both sides now monotonically increase, i.e. convex
-        # make it convex
-        """
-        idx = np.ones_like(m, dtype=bool)
-        last_val = m[-1]
-        for i in range(len(m) - 2, -1, -1):
-            if m[i] < last_val:
-                last_val = m[i]
-            else:
-                idx[i] = False
+    Like NEURON, walk each side from its end and drop a point that is not greater than the one
+    before it.
+    """
+    def convex_idx(m):
+        """Return the mask of the elements of m that NEURON keeps."""
+        kept = list(range(len(m)))
+        j = len(kept) - 1
+        while j > 0:
+            if m[kept[j]] <= m[kept[j - 1]]:
+                del kept[j]
+                if j != len(kept):
+                    j += 1
+            j -= 1
+        idx = np.zeros(len(m), dtype=bool)
+        idx[kept] = True
         return idx
 
     for i_side in [0, 1]:
@@ -96,13 +96,13 @@ def contour2centroid(mean, points):
     # assuming (falsely in general) that the center is the mean
 
     points = points - mean
-    eigen_values, eigen_vectors = np.linalg.eig(np.dot(points.T, points))
-
-    # To be consistent with NEURON eigen vector directions
-    eigen_vectors *= -1
+    eigen_values, eigen_vectors = np.linalg.eigh(np.dot(points.T, points))
 
     idx = np.argmax(eigen_values)
     major = eigen_vectors[:, idx]
+    # As NEURON does: the major axis points in the direction of its largest component
+    if major[np.argmax(np.abs(major))] < 0:
+        major = -major
     # minor is normal and in xy plane
     idx = 3 - np.argmin(eigen_values) - np.argmax(eigen_values)
     minor = eigen_vectors[:, idx]
@@ -197,8 +197,8 @@ def single_point_sphere_to_circular_contour(neuron, ensure_NRN_area=False):
     Transform a single point soma that represents a sphere into a circular contour that represents
     the same sphere.
 
-    With ensure_NRN_area=True, we perform a search on radius to ensure an equivalent
-    soma surface area, as measured by NEURON with morph_tool.neuron_surface.get_NEURON_surface.
+    With ensure_NRN_area=True, we perform a search on radius to ensure an equivalent soma surface
+    area, as NEURON computes it (morph_tool.neuron_surface.get_NEURON_equivalent_surface).
     """
     L.info('Converting 1-point soma (spherical soma) to circular contour '
            'representing the same sphere')
@@ -218,20 +218,17 @@ def single_point_sphere_to_circular_contour(neuron, ensure_NRN_area=False):
     if ensure_NRN_area:
         surf = 4.0 * np.pi * swc_radius**2
 
-        # pylint: disable=import-outside-toplevel
-        from morph_tool.neuron_surface import get_NEURON_surface
+        # pylint: disable=import-outside-toplevel,cyclic-import
+        from morph_tool.neuron_surface import get_NEURON_equivalent_surface
 
-        with tempfile.NamedTemporaryFile(suffix='.asc') as fp:
-
-            def cost(radius):
-                make_soma(radius)
-                neuron.write(fp.name)
-                return abs(surf - get_NEURON_surface(fp.name))
-
-            radius = minimize_scalar(
-                cost, bounds=(0.8 * swc_radius, 1.2 * swc_radius), options={"xatol": 1e-2}
-            ).x
+        def cost(radius):
             make_soma(radius)
+            return abs(surf - get_NEURON_equivalent_surface(neuron))
+
+        radius = minimize_scalar(
+            cost, bounds=(0.8 * swc_radius, 1.2 * swc_radius), options={"xatol": 1e-2}
+        ).x
+        make_soma(radius)
 
 
 def contour_to_cylinders(neuron):
@@ -321,6 +318,23 @@ def convert_soma(neuron, output_ext, ensure_NRN_area=False):
                 cylinder_to_cylindrical_contour(neuron)
 
 
+def _log_soma_surfaces(input_morphology, output_morphology):
+    """Log the soma surface NEURON computes before and after the conversion."""
+    # pylint: disable=import-outside-toplevel,cyclic-import
+    from morph_tool.neuron_surface import get_NEURON_equivalent_surface
+    try:
+        before = get_NEURON_equivalent_surface(input_morphology)
+        after = get_NEURON_equivalent_surface(output_morphology)
+    except Exception as e:  # pylint: disable=broad-exception-caught
+        # Only a log message: a soma NEURON cannot build must not fail the conversion.
+        L.info('Soma surface as computed by NEURON could not be computed: %s', e)
+        return
+    L.info('Soma surface as computed by NEURON:\n'
+           'before conversion: %s\n'
+           'after conversion: %s',
+           before, after)
+
+
 def convert(input_file,  # pylint: disable=too-many-positional-arguments
             output_file,
             recenter=False,
@@ -372,16 +386,7 @@ def convert(input_file,  # pylint: disable=too-many-positional-arguments
     except WriterError as e:
         raise MorphToolException('Use `sanitize` option for converting') from e
 
-    try:
-        # pylint: disable=import-outside-toplevel
-        from morph_tool.neuron_surface import get_NEURON_surface
-        L.info('Soma surface as computed by NEURON:\n'
-               'before conversion: %s\n'
-               'after conversion: %s',
-               get_NEURON_surface(input_file),
-               get_NEURON_surface(output_file))
-    except:  # noqa pylint: disable=bare-except
-        L.info('Final NEURON soma surface check was skipped probably because BluePyOpt'
-               ' or NEURON is not installed')
+    if L.isEnabledFor(logging.INFO):
+        _log_soma_surfaces(input_file, neuron)
 
     return neuron
