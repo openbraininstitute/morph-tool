@@ -93,8 +93,6 @@ def contour2centroid(mean, points):
     Most of the comments are from there, so if you want to follow along, it should
     break up the function the same way.
     """
-    L.info('Converting soma contour into a stack of cylinders')
-
     # find the major axis of the ellipsoid that best fits the shape
     # assuming (falsely in general) that the center is the mean
 
@@ -154,6 +152,17 @@ def get_NEURON_equivalent_surface(morphology):
     Contrary to :func:`morph_tool.neuron_surface.get_NEURON_surface`, any format MorphIO reads is
     accepted (an H5 contour soma gives the value NEURON computes for the same morphology written
     as ASC) and it is safe to call from several threads.
+
+    The value can differ from NEURON's for:
+
+    - a contour with an edge normal to its major axis: the points of that edge are at the same
+      position along the axis up to round-off, so which ones are kept, and the surface, depend on
+      the eigen solver (NEURON's too), the BLAS library and the platform;
+    - an SWC soma that branches at its first point: MorphIO reads it as a stack of cylinders and
+      does not keep the parents of its points, so they are joined in file order;
+    - a NeuroMorpho 3-point soma with a neurite on an outer point: NEURON then does not read it as
+      a sphere, but MorphIO does not keep where neurites attach to the soma. The length tolerance
+      of the rule bounds the error to about 1%.
 
     Args:
         morphology: a morphology file path, or a morphio.Morphology or morphio.mut.Morphology.
@@ -286,6 +295,7 @@ def single_point_sphere_to_circular_contour(neuron, ensure_NRN_area=False):
 
 def contour_to_cylinders(neuron):
     """Convert the simple contour into a cylinder."""
+    L.info('Converting soma contour into a stack of cylinders')
     mean, new_xyz = contourcenter(neuron.soma.points)
     neuron.soma.points, neuron.soma.diameters = contour2centroid(
         mean, new_xyz)
