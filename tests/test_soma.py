@@ -9,9 +9,10 @@ import numpy.testing as npt
 import pytest
 from morphio.mut import Morphology
 
-from morph_tool import converter, neuron_surface
+from morph_tool import converter, neuron_surface, soma
 from morph_tool.converter import convert
-from morph_tool.neuron_surface import get_NEURON_equivalent_surface, get_NEURON_surface
+from morph_tool.neuron_surface import get_NEURON_surface
+from morph_tool.soma import get_NEURON_equivalent_surface
 
 DATA = Path(__file__).parent / 'data'
 SOMA = DATA / 'soma_surface'
@@ -90,7 +91,7 @@ def test_contour_to_cylinders_equals_NEURON(name):
     """A contour soma becomes the same stack of cylinders as in NEURON."""
     pytest.importorskip('bluepyopt')
     morphology = Morphology(DATA / name)
-    converter.contour_to_cylinders(morphology)
+    soma.contour_to_cylinders(morphology)
     points, diameters = _NEURON_soma_points(DATA / name)
     npt.assert_allclose(morphology.soma.points, points, atol=1e-4)
     npt.assert_allclose(morphology.soma.diameters, diameters, atol=1e-4)
@@ -145,7 +146,7 @@ def test_convert_logs_surfaces_without_NEURON(output, tmp_path, caplog):
 def test_convert_skips_surfaces_if_not_logged(monkeypatch, tmp_path):
     def fail(*_):
         raise AssertionError('computed for a log message that is not emitted')
-    monkeypatch.setattr(neuron_surface, 'get_NEURON_equivalent_surface', fail)
+    monkeypatch.setattr(converter, 'get_NEURON_equivalent_surface', fail)
     logging.getLogger(converter.__name__).setLevel(logging.WARNING)
     try:
         convert(DATA / 'simple.swc', tmp_path / 'out.asc')
