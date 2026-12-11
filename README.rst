@@ -11,7 +11,7 @@ Currently MorphTool provides:
 
 - A morphology diffing tool (via CLI or python)
 - A file converter: to convert morphology files from/to the following formats: SWC, ASC, H5
-- A soma area calculator (as computed by NEURON, requires the NEURON python module)
+- A soma area calculator, as computed by NEURON: ``morph_tool.soma.get_NEURON_equivalent_surface`` (pure Python, any format) or ``morph_tool.neuron_surface.get_NEURON_surface`` (runs NEURON, requires the ``nrn`` extra)
 
 MorphIO v2 and NeuroM v1
 ------------------------
@@ -150,6 +150,8 @@ along Y.
 
 As a result, it has been chosen to take the soma surface as an
 invariant. This means soma surfaces of the input and output morphologies, as computed by NEURON, should be preserved.
+
+The conversion logs (at INFO level) both soma surfaces as NEURON computes them, with ``get_NEURON_equivalent_surface``: NEURON itself is not run.
 
 Here are the possible cases for the soma conversion:
 

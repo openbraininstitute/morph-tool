@@ -23,6 +23,7 @@ API Documentation
    morph_tool.nrnhines
    morph_tool.resampling
    morph_tool.simplify
+   morph_tool.soma
    morph_tool.spatial
    morph_tool.transform
    morph_tool.utils
