@@ -22,17 +22,34 @@ L = logging.getLogger(__name__)
 NEUROMORPHO_THREE_POINT_TOLERANCE = 0.01
 
 
+def interpolate(x, xp, fp):
+    """Linear interpolation as NEURON's ``Vector.interpolate``.
+
+    Unlike ``np.interp``, at a value repeated in ``xp`` the result is the value of its first
+    occurrence. ``xp`` must be non-decreasing.
+    """
+    x, xp, fp = (np.asarray(a, dtype=np.float64) for a in (x, xp, fp))
+    idx = np.clip(np.searchsorted(xp, x, side='left'), 1, len(xp) - 1)
+    x0, x1, y0, y1 = xp[idx - 1], xp[idx], fp[idx - 1], fp[idx]
+    with np.errstate(invalid='ignore', divide='ignore'):
+        y = np.where(x1 > x0, y0 + (x - x0) / (x1 - x0) * (y1 - y0), y1)
+    return np.where(x <= xp[0], fp[0], np.where(x > xp[-1], fp[-1], y))
+
+
 def contourcenter(xyz):
     """Python implementation of NEURON code lib/hoc/import3d/import3d_sec.hoc."""
     POINTS = 101
 
+    # NEURON computes in double precision: do not inherit MorphIO's float32.
+    xyz = np.asarray(xyz, dtype=np.float64)
     points = np.vstack((np.diff(xyz[:, :2], axis=0), xyz[0, :2]))
     perim = np.cumsum(np.hstack(((0, ), np.linalg.norm(points, axis=1))))[:-1]
 
-    d = np.linspace(0, perim[-1], POINTS)
+    # As NEURON's indgen; consecutive points with the same x and y repeat a perimeter value.
+    d = np.arange(POINTS) * (perim[-1] / (POINTS - 1))
     new_xyz = np.zeros((POINTS, 3))
     for i in range(3):
-        new_xyz[:, i] = np.interp(x=d, xp=perim, fp=xyz[:, i])
+        new_xyz[:, i] = interpolate(d, perim, xyz[:, i])
 
     mean = np.mean(new_xyz, axis=0)
 
@@ -115,8 +132,8 @@ def contour2centroid(mean, points):
 
     tobj = np.sort(np.hstack(sides))
     new_major_coord = np.linspace(tobj[1], tobj[-2], 21)
-    rads[0] = np.interp(new_major_coord, sides[0], rads[0])
-    rads[1] = np.interp(new_major_coord, sides[1], rads[1])
+    rads[0] = interpolate(new_major_coord, sides[0], rads[0])
+    rads[1] = interpolate(new_major_coord, sides[1], rads[1])
 
     points = major * new_major_coord[:, np.newaxis] + mean
     diameters = np.abs(rads[0] - rads[1])
@@ -128,13 +145,54 @@ def contour2centroid(mean, points):
     return points, diameters
 
 
-def _is_NEURON_sphere(soma):
-    """Whether NEURON reads this NeuroMorpho 3-point soma as a sphere (read_swc.hoc)."""
-    diameters = np.asarray(soma.diameters)
-    if not np.all(diameters == diameters[0]):
+def _swc_samples(path):
+    """The samples of an SWC file, in file order: ids, types, x y z, diameters and parent ids."""
+    rows = []
+    with open(path, encoding='utf-8') as swc:
+        for line in swc:
+            fields = line.split('#', 1)[0].split()
+            if len(fields) >= 7:
+                rows.append([float(field) for field in fields[:7]])
+    samples = np.array(rows, dtype=np.float64).reshape(-1, 7)
+    return (samples[:, 0].astype(int), samples[:, 1].astype(int), samples[:, 2:5],
+            2 * samples[:, 5], samples[:, 6].astype(int))
+
+
+def _swc_NEURON_surface(path):
+    """The soma surface NEURON builds from an SWC file (read_swc.hoc).
+
+    The soma points are joined to their parent soma point, as NEURON's sections do, with the
+    coordinates read in double precision as NEURON does.
+    """
+    ids, types, points, diameters, parents = _swc_samples(path)
+    index = {sample_id: i for i, sample_id in enumerate(ids)}
+    parent_index = np.array([index.get(parent, -1) for parent in parents])
+    soma = np.flatnonzero(types == 1)
+    if len(soma) == 0:
+        raise MorphToolException(f'{path} has no soma point (SWC type 1)')
+    if len(soma) == 1:
+        return float(np.pi * diameters[soma[0]] ** 2)
+    if len(soma) == 3 and _is_NEURON_three_point_sphere(points, diameters, parent_index):
+        return float(np.pi * diameters[0] ** 2)
+    samples = np.column_stack((points, diameters / 2))
+    return float(sum(morphmath.segment_area((samples[parent_index[i]], samples[i]))
+                     for i in soma
+                     if parent_index[i] >= 0 and types[parent_index[i]] == 1))
+
+
+def _is_NEURON_three_point_sphere(points, diameters, parent_index=None):
+    """Whether NEURON reads this NeuroMorpho 3-point soma as a sphere (read_swc.hoc).
+
+    The 2nd and 3rd points are children of the 1st and have no children (checked only if the
+    parent indices of the SWC samples are given), the 3 diameters are equal and the length (2nd
+    to 1st plus 3rd to 1st) is the diameter within 1%.
+    """
+    if parent_index is not None and (parent_index[1] != 0 or parent_index[2] != 0
+                                     or np.isin([1, 2], parent_index).any()):
         return False
-    points = np.asarray(soma.points)
-    length = np.linalg.norm(points[1:] - points[0], axis=1).sum()
+    if not diameters[1] == diameters[0] == diameters[2]:
+        return False
+    length = np.linalg.norm(points[1:3] - points[0], axis=1).sum()
     return abs(length / diameters[0] - 1) < NEUROMORPHO_THREE_POINT_TOLERANCE
 
 
@@ -153,16 +211,24 @@ def get_NEURON_equivalent_surface(morphology):
     accepted (an H5 contour soma gives the value NEURON computes for the same morphology written
     as ASC) and it is safe to call from several threads.
 
+    For an SWC file path, the soma is read from the file, as NEURON does: each soma point is
+    joined to its parent soma point (a soma may branch), the NeuroMorpho 3-point rule checks
+    where neurites attach, and the coordinates are read in double precision.
+
     The value can differ from NEURON's for:
 
     - a contour with an edge normal to its major axis: the points of that edge are at the same
       position along the axis up to round-off, so which ones are kept, and the surface, depend on
-      the eigen solver (NEURON's too), the BLAS library and the platform;
-    - an SWC soma that branches at its first point: MorphIO reads it as a stack of cylinders and
-      does not keep the parents of its points, so they are joined in file order;
-    - a NeuroMorpho 3-point soma with a neurite on an outer point: NEURON then does not read it as
-      a sphere, but MorphIO does not keep where neurites attach to the soma. The length tolerance
-      of the rule bounds the error to about 1%.
+      the eigen solver (NEURON's too), the BLAS library and the platform. Such edges also appear
+      when a small soma far from the origin is stored in single precision (MorphIO, H5): its
+      coordinates then fall on a coarse grid, and since MorphIO reads ASC and H5 in single
+      precision while NEURON parses ASC in double, the two can break the tie differently (about
+      1% for a 1 um soma 10 mm from the origin);
+    - a morphio.Morphology or morphio.mut.Morphology with an SWC soma: MorphIO does not keep the
+      parents of the soma points nor where neurites attach, so the points are joined in their
+      order, and a NeuroMorpho 3-point soma with a neurite on an outer point, which NEURON does
+      not read as a sphere, is (an error bounded by the 1% length tolerance). Pass the file path;
+    - an SWC file whose soma points are not its first lines.
 
     Args:
         morphology: a morphology file path, or a morphio.Morphology or morphio.mut.Morphology.
@@ -172,13 +238,16 @@ def get_NEURON_equivalent_surface(morphology):
         The soma surface in um^2.
     """
     if isinstance(morphology, (str, Path)):
+        if Path(morphology).suffix.lower() == '.swc':
+            return _swc_NEURON_surface(morphology)
         morphology = str(morphology)
     soma = Morphology(morphology).soma
-    points, diameters = np.asarray(soma.points), np.asarray(soma.diameters)
+    points = np.asarray(soma.points, dtype=np.float64)
+    diameters = np.asarray(soma.diameters, dtype=np.float64)
 
     if soma.type == SomaType.SOMA_SINGLE_POINT or (
             soma.type == SomaType.SOMA_NEUROMORPHO_THREE_POINT_CYLINDERS
-            and _is_NEURON_sphere(soma)):
+            and _is_NEURON_three_point_sphere(points, diameters)):
         return float(np.pi * diameters[0] ** 2)
     if soma.type == SomaType.SOMA_SIMPLE_CONTOUR:
         points, diameters = contour2centroid(*contourcenter(points))

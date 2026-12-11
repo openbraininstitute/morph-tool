@@ -25,11 +25,16 @@ NEURON_SURFACES = [
     (SOMA / 'single_point.swc', 314.159265),  # sphere
     (SOMA / 'neuromorpho_three_point.swc', 314.159265),  # NeuroMorpho 3-point soma: sphere
     (SOMA / 'three_point_not_sphere.swc', 345.575192),  # length != diameter: two cylinders
+    # a neurite on an outer point: two cylinders, though the length is the diameter within 1%
+    (SOMA / 'three_point_neurite_on_outer.swc', 316.672537),
     (SOMA / 'cylinder_stack.swc', 313.272878),  # stack of cylinders
+    (SOMA / 'soma_branching_at_root.swc', 446.314262),  # each point joined to its parent
+    (SOMA / 'soma_bifurcation.swc', 457.434643),  # MorphIO cannot read it
     (SOMA / 'round_contour.asc', 588.993028),  # contour: stack along the major axis
     (SOMA / 'tilted_contour.asc', 594.841313),  # major axis not along x or y
     (SOMA / 'tilted_contour.h5', 594.841319),
     (SOMA / 'long_contour.asc', 4681.742616),  # longer than 40 um: several NEURON segments
+    (SOMA / 'z_step_contour.asc', 397.999926),  # consecutive points differing only in z
     # Reconstructions.
     (DATA / 'neuron.asc', 476.050405),
     (DATA / 'tkb061126a4_ch0_cc2_h_zk_60x_1.asc', 476.050405),
@@ -85,9 +90,31 @@ def test_equals_NEURON(path, _, tmp_path):
                         get_NEURON_surface(_NEURON_readable(path, tmp_path)), rtol=1e-6)
 
 
+def test_interpolate_equals_NEURON():
+    """As NEURON's Vector.interpolate, also at repeated values (where np.interp differs)."""
+    neuron = pytest.importorskip('neuron')
+    rng = np.random.default_rng(0)
+    for _ in range(200):
+        xp = np.sort(rng.integers(0, 8, size=12)).astype(float)
+        fp = rng.normal(size=12)
+        x = np.sort(np.concatenate((rng.uniform(-1, 9, size=20), xp)))
+        expected = neuron.h.Vector()
+        expected.interpolate(neuron.h.Vector(x), neuron.h.Vector(xp), neuron.h.Vector(fp))
+        npt.assert_allclose(soma.interpolate(x, xp, fp), np.array(expected), rtol=0, atol=1e-12)
+
+
+@pytest.mark.parametrize('name', ['soma_branching_at_root.swc', 'three_point_neurite_on_outer.swc'])
+def test_SWC_morphology_object_ignores_parents(name):
+    """MorphIO does not keep the soma parents: only the file path gives NEURON's value."""
+    path = SOMA / name
+    assert not np.isclose(get_NEURON_equivalent_surface(morphio.Morphology(path)),
+                          get_NEURON_equivalent_surface(path), rtol=1e-3)
+
+
 @pytest.mark.parametrize('name', ['neuron.asc', 'amira_cell.asc', 'two_axons.asc',
                                   'soma_surface/tilted_contour.asc',
-                                  'soma_surface/long_contour.asc'])
+                                  'soma_surface/long_contour.asc',
+                                  'soma_surface/z_step_contour.asc'])
 def test_contour_to_cylinders_equals_NEURON(name):
     """A contour soma becomes the same stack of cylinders as in NEURON."""
     pytest.importorskip('bluepyopt')
@@ -145,7 +172,9 @@ def test_convert_logs_surfaces_without_NEURON(output, tmp_path, caplog):
     record = next(r for r in caplog.records if 'before conversion' in r.getMessage())
     before, after = record.args
     npt.assert_allclose(before, 476.050401, rtol=1e-6)
-    assert after == get_NEURON_equivalent_surface(tmp_path / output)
+    # The logged value comes from the converted morphology in memory (single precision), the
+    # file is read in double precision.
+    npt.assert_allclose(after, get_NEURON_equivalent_surface(tmp_path / output), rtol=1e-9)
 
 
 def test_convert_skips_surfaces_if_not_logged(monkeypatch, tmp_path, caplog):
